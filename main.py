@@ -2,79 +2,47 @@ import base64
 import csv
 import hashlib
 import hmac
+import json
 import os
 import re
 import time
 from datetime import datetime
-from time import sleep
 
 import requests
-from selenium import webdriver
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.ui import WebDriverWait
 
 
-def get_browser_options():
-    options = webdriver.ChromeOptions()
-    options.add_argument('--headless=new')                                      # 无头模式（新版 headless 模式，兼容性更好）
-    options.add_argument('--no-sandbox')                                        # Linux 环境下以 root 运行时必需
-    options.add_argument('--disable-dev-shm-usage')                             # 避免 /dev/shm 空间不足导致崩溃
-    options.add_argument('--disable-gpu')                                       # 禁用GPU加速
-    options.add_argument('--disable-blink-features=AutomationControlled')       # 实现规避检测
-    options.add_experimental_option('excludeSwitches', ['enable-logging'])      # 禁止输出浏览器日志
-    options.add_argument('--start-maximized')                                   # 最大化，方便后面js脚本运行
-    options.add_experimental_option("excludeSwitches", ["enable-automation"])   # 禁用浏览器正在被自动化程序控制的提示
-    options.add_argument('--ignore-certificate-errors')                         # 添加为启动选项来忽略不受信任的证书错误
-    options.add_argument(
-        "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/87.0.4280.88 Safari/537.36"
-        )
-    options.add_argument('--log-level=3')                                       # 禁止输出一大串日志
-    return options
+BASE_URL = "http://sqk.ziboshuiwen.com"
+WATER_LEVEL_URL = f"{BASE_URL}/Shui/ShiShiShuiWei.aspx"
+FLOW_RATE_URL = f"{BASE_URL}/Shui/ShiCeLiuLiang.aspx"
 
-def get_driver():
-    options = get_browser_options()
-    # Selenium 4.x 自带 Selenium Manager，会自动下载匹配的 ChromeDriver
-    driver = webdriver.Chrome(options=options)
-    driver.implicitly_wait(60)  # 全局最大等待时间
-    return driver
 
-def get_data(driver):
-    
-    driver.get(f'http://sqk.ziboshuiwen.com/')
+def get_station_row(session, url, station_name):
+    """Return a station's data row embedded in a hydrology page."""
+    response = session.get(url, timeout=30)
+    response.raise_for_status()
 
-    sleep(1)
-    driver.refresh()
-    WebDriverWait(driver, 8).until(EC.presence_of_element_located((By.TAG_NAME, "iframe")))
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'"f0"\s*:\s*', response.text):
+        row, _ = decoder.raw_decode(response.text, match.end())
+        if len(row) > 1 and station_name in row[1]:
+            return row
 
-    # 1. 获取所有 iframe
-    iframes = driver.find_elements(By.TAG_NAME, "iframe")
+    raise ValueError(f"页面 {url} 中未找到测站“{station_name}”")
 
-    # 2. 切换到第一个 iframe
-    driver.switch_to.frame(iframes[0])
 
-    # 获取页面元素
-    span = driver.find_element(By.CLASS_NAME, "value")
-    inner_html = span.get_attribute("innerHTML")
+def get_data():
+    """Fetch current water level and the latest measured flow for 岔河."""
+    with requests.Session() as session:
+        water_row = get_station_row(session, WATER_LEVEL_URL, "岔河")
+        flow_row = get_station_row(session, FLOW_RATE_URL, "岔河")
 
-    pattern = r"\[.*?岔河.*?\]水位:(\d+(\.\d+)?)[^，]*，流量:(\d+(\.\d+)?)"
-    match = re.search(pattern, inner_html)
-    
-    # 获取当前日期和时间
+    water_level = water_row[2]
+    flow_rate = flow_row[2]
     current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    message_content = f"岔河 水位: {water_level}，流量: {flow_rate}"
+    print(message_content)
+    return message_content, current_time, water_level, flow_rate
 
-    if match:
-        water_level = match.group(1)
-        flow_rate = match.group(3)
-        message_content = f"岔河 水位: {water_level}，流量: {flow_rate}"
-        print(message_content)
-        # 成功匹配时，返回所需的所有数据
-        return message_content, current_time, water_level, flow_rate
-    else:
-        message_content = "未找到“岔河”的数据"
-        print(message_content)
-        # 未匹配时，返回 None 以供后续判断
-        return message_content, current_time, None, None
 
 def create_sign(secret, timestamp):
     """生成签名"""
@@ -126,10 +94,8 @@ def main():
     webhook_base_url = os.getenv("webhook_base_url")
     secret = os.getenv("secret")
 
-    driver = get_driver()
-    
     # 获取数据，这里解包返回的四个变量
-    message_content, current_time, water_level, flow_rate = get_data(driver)
+    message_content, current_time, water_level, flow_rate = get_data()
     
     # 如果成功获取到了水位和流量，就写入 CSV
     if water_level is not None and flow_rate is not None:
@@ -141,9 +107,6 @@ def main():
         send_dingtalk_message_with_sec(webhook_base_url, secret, message_content)
     else:
         print("未配置 webhook_base_url 或 secret，跳过钉钉推送。")
-
-    driver.close()
-    driver.quit()
 
 if __name__ == '__main__':
     main()
